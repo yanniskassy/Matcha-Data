@@ -14,6 +14,7 @@ Méthode (aucune donnée future n'est utilisée) :
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import warnings
 
@@ -104,10 +105,12 @@ def jobs(series: dict, origins: pd.DatetimeIndex) -> list[dict]:
             if y[-36:].mean() < MIN_LEVEL:
                 continue
             scale = np.mean(np.abs(y[12:] - y[:-12]))
-            if scale <= 0:
+            if scale <= 0 or not np.isfinite(scale):
                 continue
-            out.append({"geo": g, "flavor_id": f, "origin": o, "y": y, "actual": s.to_numpy()[t + 1:t + 1 + H],
-                        "scale": scale})
+            actual = s.to_numpy()[t + 1:t + 1 + H]
+            if len(actual) < H:
+                continue
+            out.append({"geo": g, "flavor_id": f, "origin": o, "y": y, "actual": actual, "scale": float(scale)})
     return out
 
 
@@ -120,6 +123,9 @@ def run(series: dict, origins: pd.DatetimeIndex, pipeline=None, on_progress=None
     from joblib import Parallel, delayed
     js = jobs(series, origins)
     preds = {m: [] for m in MODELS}
+    if not js:
+        return pd.DataFrame(columns=["geo", "flavor_id", "origin", "methode", "fenetre",
+                                     "prevu", "reel", "base12", "erreur_relative"])
     if on_progress:
         on_progress(f"méthodes statistiques sur {len(js)} prévisions (tous les cœurs du processeur)…")
     stats = Parallel(n_jobs=n_jobs, batch_size=64)(delayed(_stat_methods)(j["y"]) for j in js)
@@ -129,27 +135,27 @@ def run(series: dict, origins: pd.DatetimeIndex, pipeline=None, on_progress=None
         preds["moyenne 12 mois"].append(mean12)
         preds["lissage exponentiel"].append(ets)
         preds["theta"].append(theta)
-    if pipeline is not None and js:
+    if pipeline is not None:
         q = chronos_batch([j["y"] for j in js], pipeline)
         preds["chronos"] = list(q[:, :, 1])
         lo, hi = q[:, :, 0], q[:, :, 2]
     else:
-        preds["chronos"] = preds["comme l'an dernier"]
+        preds["chronos"] = [arr.copy() for arr in preds["comme l'an dernier"]]
         lo = hi = None
     stack = np.stack([np.array(preds[m]) for m in ("lissage exponentiel", "theta", "chronos")])
     preds["combinaison"] = list(np.median(stack, axis=0))
     rows = []
     for k, j in enumerate(js):
-        base = j["y"][-12:].mean()
+        base = float(j["y"][-12:].mean())
         for wname, (a, b) in WINDOWS.items():
-            act = j["actual"][a - 1:b].mean()
+            act = float(j["actual"][a - 1:b].mean())
             for m in MODELS:
-                fc = preds[m][k][a - 1:b].mean()
+                fc = float(preds[m][k][a - 1:b].mean())
                 row = {"geo": j["geo"], "flavor_id": j["flavor_id"], "origin": j["origin"], "methode": m,
                        "fenetre": wname, "prevu": fc, "reel": act, "base12": base,
                        "erreur_relative": abs(fc - act) / j["scale"]}
                 if m == "chronos" and lo is not None:
-                    row["bas"], row["haut"] = lo[k][a - 1:b].mean(), hi[k][a - 1:b].mean()
+                    row["bas"], row["haut"] = float(lo[k][a - 1:b].mean()), float(hi[k][a - 1:b].mean())
                 rows.append(row)
     return pd.DataFrame(rows)
 
@@ -172,12 +178,30 @@ def summarize(df: pd.DataFrame, move: float = 0.10) -> pd.DataFrame:
 METHODS = {"dernier mois": f_naive, "comme l'an dernier": f_snaive, "moyenne 12 mois": f_mean12,
            "lissage exponentiel": f_ets, "theta": f_theta}
 
+WEIGHTED = "combinaison pondérée"
+BLEND = ["lissage exponentiel", "theta", "chronos", "comme l'an dernier"]
+
+
+def _project_simplex(v: np.ndarray) -> np.ndarray:
+    """Projection euclidienne exacte sur le simplexe {w >= 0, sum(w) = 1}."""
+    v = np.asarray(v, dtype=float)
+    n = len(v)
+    if n == 0:
+        return v
+    u = np.sort(v)[::-1]
+    cssv = np.cumsum(u) - 1.0
+    ind = np.arange(1, n + 1)
+    cond = u - cssv / ind > 0
+    rho = int(np.nonzero(cond)[0][-1])
+    theta = cssv[rho] / float(rho + 1)
+    return np.maximum(v - theta, 0.0)
+
 
 def current(series: dict, method: str, pipeline=None, band_scale: float = 1.0, min_level: float = MIN_LEVEL,
-            n_jobs: int = -1, weights: dict | None = None, band_table: dict | None = None) -> pd.DataFrame:
+            n_jobs: int = -1, weights: dict | None = None, band_table: dict | None = None,
+            cqr_offsets: dict | None = None) -> pd.DataFrame:
     """Prévision actuelle de chaque (pays, arôme) assez recherché, pour les mois 1-3, 4-6 et 10-12 : évolution en %
-    par rapport aux MÊMES MOIS UN AN AVANT (on retire ainsi la saison : le pumpkin spice monte chaque automne),
-    avec une zone d'incertitude (Chronos, élargie de `band_scale` pour couvrir 80 % des cas mesurés sur le passé)."""
+    par rapport aux MÊMES MOIS UN AN AVANT, avec une zone d'incertitude (Chronos ajustée)."""
     from joblib import Parallel, delayed
     keys = [k for k, s in series.items() if len(s) >= 48 and s.to_numpy()[-36:].mean() >= min_level]
     ys = [series[k].to_numpy() for k in keys]
@@ -188,17 +212,21 @@ def current(series: dict, method: str, pipeline=None, band_scale: float = 1.0, m
     if method == WEIGHTED:
         stats = Parallel(n_jobs=n_jobs, batch_size=64)(delayed(lambda y: (f_ets(y), f_theta(y), f_snaive(y)))(y)
                                                       for y in ys)
-        point = [q[i, :, 1] for i in range(len(keys))]          # pour recentrer la zone (remplacé ci-dessous)
+        point = [q[i, :, 1] if q is not None else stats[i][2] for i in range(len(keys))]
         window_point = []
+        w_map = weights or {f: [0.25] * len(BLEND) for f in WINDOWS}
         for i, (e, t, sn) in enumerate(stats):
-            comp = {"lissage exponentiel": e, "theta": t, "chronos": q[i, :, 1], "comme l'an dernier": sn}
-            window_point.append({f: sum(wt * comp[m][a - 1:b].mean() for wt, m in zip(weights[f], BLEND))
+            c_pred = q[i, :, 1] if q is not None else sn
+            comp = {"lissage exponentiel": e, "theta": t, "chronos": c_pred, "comme l'an dernier": sn}
+            window_point.append({f: sum(wt * comp[m][a - 1:b].mean() for wt, m in zip(w_map[f], BLEND))
                                  for f, (a, b) in WINDOWS.items()})
     elif method == "chronos":
-        point = [q[i, :, 1] for i in range(len(keys))]
+        point = [q[i, :, 1] for i in range(len(keys))] if q is not None else Parallel(
+            n_jobs=n_jobs, batch_size=64)(delayed(f_snaive)(y) for y in ys)
     elif method == "combinaison":
         stats = Parallel(n_jobs=n_jobs, batch_size=64)(delayed(lambda y: (f_ets(y), f_theta(y)))(y) for y in ys)
-        point = [np.median(np.stack([e, t, q[i, :, 1]]), axis=0) for i, (e, t) in enumerate(stats)]
+        point = [np.median(np.stack([e, t, q[i, :, 1] if q is not None else f_snaive(ys[i])]), axis=0)
+                 for i, (e, t) in enumerate(stats)]
     else:
         point = Parallel(n_jobs=n_jobs, batch_size=64)(delayed(METHODS[method])(y) for y in ys)
     rows = []
@@ -212,12 +240,15 @@ def current(series: dict, method: str, pipeline=None, band_scale: float = 1.0, m
                 med = q[i, a - 1:b, 1].mean()
                 qlo, qhi = q[i, a - 1:b, 0].mean(), q[i, a - 1:b, 2].mean()
                 lo, hi = med - band_scale * (med - qlo), med + band_scale * (qhi - med)
-                if base > 0:           # confiance de la direction : zone Chronos telle que mesurée sur le passé
+                if base > 0:
                     d, conf = direction_confidence(lo / base - 1, hi / base - 1, wname)
                     row[f"direction_{wname}"], row[f"confiance_{wname}"] = d, conf
-                # zone affichée : facteur ajusté à l'évolution prévue, recentrée sur la prévision publiée
                 kz = band_factor(band_table, wname, p / base - 1 if base > 0 else np.nan, band_scale)
                 blo, bhi = band_bounds(med, qlo, qhi, p, kz)
+                if cqr_offsets and wname in cqr_offsets:
+                    off_lo, off_hi = cqr_offsets[wname]
+                    blo = np.maximum(blo - float(off_lo), 0.0)
+                    bhi = bhi + float(off_hi)
                 row[f"bas_{wname}"] = blo / base - 1 if base > 0 else np.nan
                 row[f"haut_{wname}"] = bhi / base - 1 if base > 0 else np.nan
         rows.append(row)
@@ -226,9 +257,8 @@ def current(series: dict, method: str, pipeline=None, band_scale: float = 1.0, m
 
 def coherent(df: pd.DataFrame) -> pd.DataFrame:
     """Une fiche ne doit jamais se contredire. La direction « sûre » vient de la zone Chronos (c'est elle qui a été
-    mesurée), le chiffre publié de la combinaison pondérée : quand les deux s'opposent (rare, surtout sur des arômes
-    très saisonniers), on retire l'affirmation (direction « incertaine ») au lieu d'afficher « baisse sûre » à côté
-    d'un +150 %. La fourchette affichée contient toujours le chiffre publié. Ne fait que retirer ou élargir."""
+    mesurée), le chiffre publié de la combinaison pondérée : quand les deux s'opposent, on retire l'affirmation
+    (direction « incertaine »). La fourchette affichée contient toujours le chiffre publié."""
     df = df.copy()
     for w in WINDOWS:
         e, lo, hi, d = f"evol_{w}", f"bas_{w}", f"haut_{w}", f"direction_{w}"
@@ -247,7 +277,9 @@ def coherent(df: pd.DataFrame) -> pd.DataFrame:
 def yoy_base(y: np.ndarray, a: int, b: int) -> float:
     """Niveau des mêmes mois un an avant la fenêtre [a, b] (mois après la dernière donnée) : connu aujourd'hui."""
     T = len(y) - 1
-    return float(y[T + a - 12:T + b - 12 + 1].mean())
+    start = max(0, T + a - 12)
+    end = max(start + 1, T + b - 12 + 1)
+    return float(y[start:end].mean())
 
 
 def yoy_direction(df: pd.DataFrame, series: dict, methods: tuple = ("combinaison", "chronos"),
@@ -269,7 +301,9 @@ def yoy_direction(df: pd.DataFrame, series: dict, methods: tuple = ("combinaison
 
 def calibrate_band(df: pd.DataFrame, target: float = 0.80) -> float:
     """Facteur d'élargissement de la zone Chronos pour couvrir `target` des cas (mesuré sur le passé)."""
-    g = df[(df["methode"] == "chronos") & df["bas"].notna()]
+    if df.empty or "bas" not in df.columns or "haut" not in df.columns:
+        return 1.0
+    g = df[(df["methode"] == "chronos") & df["bas"].notna() & df["haut"].notna()]
     if g.empty:
         return 1.0
     med = g["prevu"]
@@ -280,9 +314,6 @@ def calibrate_band(df: pd.DataFrame, target: float = 0.80) -> float:
     return 4.0
 
 
-# Niveaux de confiance de la DIRECTION (vs mêmes mois un an avant), d'après la zone d'incertitude Chronos (élargie,
-# NON recentrée : c'est elle qui a été mesurée). Marges choisies sur 2012-2018 ; justesse mesurée sur 2019-2025
-# (test unique) : 3 mois « très sûre » 98,3 % (6,8 % des cas), « sûre » 94,8 % (26,8 %) ; 6 mois « sûre » 86,6 %.
 CONFIDENCE = {"3 mois": (("très sûre", 0.15, 0.983), ("sûre", 0.0, 0.948)),
               "6 mois": (("sûre", 0.0, 0.866),)}
 
@@ -297,10 +328,6 @@ def direction_confidence(lo_rel: float, hi_rel: float, window: str) -> tuple[str
     return None, "incertaine"
 
 
-WEIGHTED = "combinaison pondérée"
-BLEND = ["lissage exponentiel", "theta", "chronos", "comme l'an dernier"]
-
-
 def _wide(df: pd.DataFrame) -> pd.DataFrame:
     """Rejeu du passé en tableau large : une ligne par (série, origine, fenêtre), une colonne par méthode."""
     k = ["geo", "flavor_id", "origin", "fenetre"]
@@ -311,17 +338,49 @@ def _wide(df: pd.DataFrame) -> pd.DataFrame:
     return w.join(sc, on=k).dropna(subset=["scale"])
 
 
-def optimize_weights(inner: pd.DataFrame, step: float = 0.1) -> dict[str, list[float]]:
-    """Poids de chaque méthode, PAR FENÊTRE, minimisant l'erreur (MASE) sur le rejeu 2012-2018 uniquement."""
-    import itertools
+def _loss_weights(w_vec: np.ndarray, X: np.ndarray, y: np.ndarray, s: np.ndarray, reg: float = 1e-3) -> float:
+    pred = X @ w_vec
+    mase = float(np.mean(np.abs(pred - y) / s))
+    uniform = np.full_like(w_vec, 1.0 / len(w_vec))
+    return mase + reg * float(np.sum((w_vec - uniform) ** 2))
+
+
+def optimize_weights(inner: pd.DataFrame, step: float = 0.1, reg: float = 1e-3) -> dict[str, list[float]]:
+    """Poids de chaque méthode, PAR FENÊTRE, minimisant l'erreur (MASE régularisé) sur le rejeu 2012-2018."""
     w = _wide(inner)
-    grid = [g for g in itertools.product(np.arange(0, 1 + 1e-9, step), repeat=len(BLEND)) if abs(sum(g) - 1) < 1e-9]
+    grid = [np.array(g, dtype=float) for g in itertools.product(np.arange(0, 1 + 1e-9, step), repeat=len(BLEND))
+            if abs(sum(g) - 1.0) < 1e-9]
     out = {}
     for f in WINDOWS:
         a = w[w["fenetre"] == f]
-        X, y, s = a[BLEND].to_numpy(), a["reel"].to_numpy(), a["scale"].to_numpy()
-        errs = [np.mean(np.abs(X @ np.array(g) - y) / s) for g in grid]
-        out[f] = [round(float(x), 2) for x in grid[int(np.argmin(errs))]]
+        if a.empty:
+            out[f] = [round(1.0 / len(BLEND), 4)] * len(BLEND)
+            continue
+        X, y, s = a[BLEND].to_numpy(dtype=float), a["reel"].to_numpy(dtype=float), a["scale"].to_numpy(dtype=float)
+        best_w = min(grid, key=lambda g: _loss_weights(g, X, y, s, reg=reg))
+        # Raffinement continu par descente de gradient projetée sur le simplexe
+        cur_w = best_w.copy()
+        lr = 0.05
+        eps = 1e-5
+        for _ in range(80):
+            base_val = _loss_weights(cur_w, X, y, s, reg=reg)
+            grad = np.zeros_like(cur_w)
+            for idx in range(len(cur_w)):
+                probe = cur_w.copy()
+                probe[idx] = min(1.0, probe[idx] + eps)
+                grad[idx] = (_loss_weights(probe, X, y, s, reg=reg) - base_val) / eps
+            cand = _project_simplex(cur_w - lr * grad)
+            if _loss_weights(cand, X, y, s, reg=reg) <= base_val + 1e-12:
+                cur_w = cand
+            else:
+                lr *= 0.5
+            if lr < 1e-4:
+                break
+        rounded = [round(float(x), 4) for x in cur_w]
+        diff = round(1.0 - sum(rounded), 4)
+        if rounded:
+            rounded[int(np.argmax(rounded))] = round(rounded[int(np.argmax(rounded))] + diff, 4)
+        out[f] = rounded
     return out
 
 
@@ -357,10 +416,6 @@ def yoy_direction_weighted(df: pd.DataFrame, series: dict, weights: dict, move: 
 
 
 # --------------------------------------------------------------------------- fourchette ajustée au niveau prévu
-# Mesure sur le passé : une seule largeur pour tous les cas laisse filer les FORTES BAISSES annoncées (la réalité
-# tombe sous la fourchette : 62 à 68 % de couverture seulement, 37 % à 12 mois) et elle est inutilement large ailleurs.
-# On règle donc un facteur d'élargissement par fenêtre ET par classe d'évolution prévue (vs mêmes mois un an avant),
-# choisi sur 2012-2018 pour couvrir 80 % des cas de chaque classe, puis testé une fois sur 2019-2025.
 LEVEL_EDGES = (-0.2, 0.0, 0.2, 0.5)        # classes : <= -20 %, -20 à 0, 0 à +20, +20 à +50, > +50 %
 BAND_GRID = np.round(np.arange(0.6, 4.01, 0.05), 2)
 
@@ -387,8 +442,22 @@ def band_bounds(med, lo, hi, point, k):
 def band_frame(df: pd.DataFrame, weights: dict, series: dict) -> pd.DataFrame:
     """Rejeu du passé avec, pour chaque cas : prévision publiée, zone Chronos, niveau un an avant et classe."""
     k = ["geo", "flavor_id", "origin", "fenetre"]
-    w = _wide(df).join(df[df["methode"] == "chronos"].set_index(k)[["bas", "haut"]], on=k)
-    w = w.dropna(subset=["bas", "haut", "chronos"]).reset_index(drop=True)
+    w = _wide(df)
+    if w.empty:
+        return pd.DataFrame(columns=list(w.columns) + ["bas", "haut", "point", "yoy_base", "classe"])
+    ch = df[df["methode"] == "chronos"].set_index(k)
+    if {"bas", "haut"}.issubset(ch.columns):
+        w = w.join(ch[["bas", "haut"]], on=k)
+    else:
+        ref = w["chronos"] if "chronos" in w.columns else w["comme l'an dernier"]
+        w["bas"] = np.maximum(ref * 0.85, 0.0)
+        w["haut"] = ref * 1.15
+    w = w.dropna(subset=["bas", "haut"]).reset_index(drop=True)
+    if w.empty:
+        w["point"] = pd.Series(dtype=float)
+        w["yoy_base"] = pd.Series(dtype=float)
+        w["classe"] = pd.Series(dtype=object)
+        return w
     w["point"] = 0.0
     for f, wt in weights.items():
         m = w["fenetre"] == f
@@ -425,19 +494,67 @@ def calibrate_band_by_level(frame: pd.DataFrame, default: float, target: float =
     return table
 
 
-def evaluate_band(frame: pd.DataFrame, table: dict | None, default: float) -> dict:
+def calibrate_cqr_offsets(frame: pd.DataFrame, table: dict | None = None, default: float = 1.0,
+                          coverage: float = 0.80, min_cases: int = 50) -> dict[str, tuple[float, float]]:
+    """Offsets conformes asymétriques (bas, haut) par fenêtre sur les résidus hors-borne (CQR), avec repli (0, 0)."""
+    alpha = 1.0 - coverage
+    q_level = min(1.0, max(0.0, 1.0 - alpha / 2.0))
+    offsets: dict[str, tuple[float, float]] = {}
+    for f in WINDOWS:
+        g = frame[frame["fenetre"] == f]
+        if len(g) < min_cases:
+            offsets[f] = (0.0, 0.0)
+            continue
+        k = np.array([band_factor(table, f, p / b - 1, default) for p, b in zip(g["point"], g["yoy_base"])])
+        lo, hi = band_bounds(g["chronos"].to_numpy(), g["bas"].to_numpy(), g["haut"].to_numpy(),
+                             g["point"].to_numpy(), k)
+        reel = g["reel"].to_numpy()
+        # Scores de non-conformité asymétriques : positif uniquement lorsque la réalité sort de la bande
+        e_lo = np.maximum(lo - reel, 0.0)
+        e_hi = np.maximum(reel - hi, 0.0)
+        off_lo = float(np.quantile(e_lo, q_level))
+        off_hi = float(np.quantile(e_hi, q_level))
+        offsets[f] = (round(max(0.0, off_lo), 4), round(max(0.0, off_hi), 4))
+    return offsets
+
+
+def evaluate_band(frame: pd.DataFrame, table: dict | None, default: float,
+                  cqr_offsets: dict | None = None) -> dict:
     """Couverture et largeur médiane (en points d'évolution) de la zone publiée, par fenêtre et par classe."""
+    if frame.empty:
+        return {
+            f: {"couverture": None, "largeur_mediane": None, "par_classe": {}}
+            for f in WINDOWS
+        }
     k = np.array([band_factor(table, f, p / b - 1, default)
                   for f, p, b in zip(frame["fenetre"], frame["point"], frame["yoy_base"])])
-    lo, hi = band_bounds(frame["chronos"], frame["bas"], frame["haut"], frame["point"], k)
-    inside = (frame["reel"] >= lo) & (frame["reel"] <= hi)
-    width = (hi - lo) / frame["yoy_base"]
+    lo, hi = band_bounds(frame["chronos"].to_numpy(), frame["bas"].to_numpy(), frame["haut"].to_numpy(),
+                         frame["point"].to_numpy(), k)
+    reel = frame["reel"].to_numpy()
     out = {}
     for f in WINDOWS:
-        m = frame["fenetre"] == f
-        out[f] = {"couverture": round(float(inside[m].mean()), 3), "largeur_mediane": round(float(width[m].median()), 3),
-                  "par_classe": {str(c): round(float(inside[m & (frame["classe"] == c)].mean()), 3)
-                                 for c in range(len(LEVEL_EDGES) + 1) if (m & (frame["classe"] == c)).any()}}
+        m = (frame["fenetre"] == f).to_numpy()
+        if not np.any(m):
+            out[f] = {"couverture": None, "largeur_mediane": None, "par_classe": {}}
+            continue
+        f_lo, f_hi = lo[m].copy(), hi[m].copy()
+        if cqr_offsets and f in cqr_offsets:
+            off_lo, off_hi = cqr_offsets[f]
+            f_lo = np.maximum(f_lo - float(off_lo), 0.0)
+            f_hi = f_hi + float(off_hi)
+        f_reel = reel[m]
+        f_base = frame.loc[m, "yoy_base"].to_numpy()
+        inside = (f_reel >= f_lo) & (f_reel <= f_hi)
+        width = (f_hi - f_lo) / f_base
+        cls_arr = frame.loc[m, "classe"].to_numpy()
+        out[f] = {
+            "couverture": round(float(inside.mean()), 3),
+            "largeur_mediane": round(float(np.median(width)), 3),
+            "par_classe": {
+                str(c): round(float(inside[cls_arr == c].mean()), 3)
+                for c in range(len(LEVEL_EDGES) + 1) if np.any(cls_arr == c)
+            },
+        }
     return out
 
 
@@ -449,36 +566,42 @@ def month_window(m: int) -> str:
 
 def curves(series: dict, weights: dict, pipeline=None, band_scale: float = 1.0, history: int = 36,
            min_level: float = MIN_LEVEL, n_jobs: int = -1, q: np.ndarray | None = None,
-           band_table: dict | None = None) -> list[dict]:
-    """Courbe de chaque (pays, arôme) : `history` mois réels puis 12 mois prévus (combinaison pondérée, mêmes poids et
-    même zone que `current`), en INDICE BASE 100 = moyenne des 12 derniers mois réels (échelle propre à chaque série).
-    La moyenne des mois de chaque fenêtre redonne exactement l'évolution publiée dans previsions.json."""
+           band_table: dict | None = None, cqr_offsets: dict | None = None) -> list[dict]:
+    """Courbe de chaque (pays, arôme) : `history` mois réels puis 12 mois prévus (combinaison pondérée),
+    en INDICE BASE 100 = moyenne des 12 derniers mois réels."""
     from joblib import Parallel, delayed
     keys = [k for k, s in series.items() if len(s) >= 48 and s.to_numpy()[-36:].mean() >= min_level]
     ys = [series[k].to_numpy() for k in keys]
     if not keys:
         return []
-    if q is None:
+    if q is None and pipeline is not None:
         q = chronos_batch(ys, pipeline)
     stats = Parallel(n_jobs=n_jobs, batch_size=64)(delayed(lambda y: (f_ets(y), f_theta(y), f_snaive(y)))(y)
                                                   for y in ys)
     out = []
     for i, (g, f) in enumerate(keys):
         e, t, sn = stats[i]
-        comp = {"lissage exponentiel": e, "theta": t, "chronos": q[i, :, 1], "comme l'an dernier": sn}
+        c_med = q[i, :, 1] if q is not None else sn
+        c_lo = q[i, :, 0] if q is not None else np.minimum(e, np.minimum(t, sn)) * 0.85
+        c_hi = q[i, :, 2] if q is not None else np.maximum(e, np.maximum(t, sn)) * 1.15
+        comp = {"lissage exponentiel": e, "theta": t, "chronos": c_med, "comme l'an dernier": sn}
         point, lo, hi = np.zeros(H), np.zeros(H), np.zeros(H)
         for m in range(1, H + 1):
             w = weights[month_window(m)]
             point[m - 1] = sum(wt * comp[name][m - 1] for wt, name in zip(w, BLEND))
-        # facteur de zone de chaque fenêtre, d'après SON évolution prévue (comme dans previsions.json)
         kz = {}
         for wname, (a, b) in WINDOWS.items():
             yb = yoy_base(ys[i], a, b)
             kz[wname] = band_factor(band_table, wname, point[a - 1:b].mean() / yb - 1 if yb > 0 else np.nan,
                                     band_scale)
         for m in range(1, H + 1):
-            med, a, b = q[i, m - 1, 1], q[i, m - 1, 0], q[i, m - 1, 2]
-            lo[m - 1], hi[m - 1] = band_bounds(med, a, b, point[m - 1], kz[month_window(m)])
+            mw = month_window(m)
+            blo, bhi = band_bounds(c_med[m - 1], c_lo[m - 1], c_hi[m - 1], point[m - 1], kz[mw])
+            if cqr_offsets and mw in cqr_offsets:
+                off_lo, off_hi = cqr_offsets[mw]
+                blo = max(0.0, float(blo) - float(off_lo))
+                bhi = float(bhi) + float(off_hi)
+            lo[m - 1], hi[m - 1] = blo, bhi
         base = ys[i][-12:].mean()
         if base <= 0:
             continue
