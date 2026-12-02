@@ -46,13 +46,11 @@ log = logging.getLogger(__name__)
 OUT_DIR = ROOT / "data" / "sample"
 RISE_THRESHOLD = 0.20      # « monte » : +20 % sur 13 semaines
 YOY_THRESHOLD = 0.20       # ... et +20 % vs l'an dernier à la même période (pas une simple saison)
-KEEP_GAIN = 0.50           # « pérenne » : un an après, garde au moins 50 % du gain
+KEEP_GAIN = 0.50           # « pérenne » : un an après, garde au moins 50 % de son gain
 CUTOFF_STEP = 4            # une date T0 toutes les 4 semaines
 MIN_LEVEL = 5.0            # en dessous (sur 100), Google Trends est trop bruité
 FEATURES = ["croissance_13s", "croissance_52s", "volatilite_26s", "pic_ratio", "acceleration",
             "popularite_vs_ancre", "produits_marche"]          # toutes les variables calculées (exportées pour Orange)
-# Variables du modèle V2 : la FORME de la courbe. Choisies parmi 10 variantes comparées en leave-one-flavor-out
-# (meilleure accuracy équilibrée). Plus de variables = le modèle apprend du bruit avec seulement ~34 arômes.
 MODEL_FEATURES = ["pic_ratio", "volatilite_26s", "acceleration", "croissance_13s"]
 FEATURE_HELP = {
     "croissance_13s": "croissance des recherches sur 13 semaines (vs 13 semaines précédentes)",
@@ -63,7 +61,6 @@ FEATURE_HELP = {
     "popularite_vs_ancre": "niveau de recherche comparé à la vanille (terme d'ancrage)",
     "produits_marche": "produits Open Food Facts citant l'arôme et ajoutés avant la date (log)",
 }
-# Rayons du supermarché 3D : les 14 types de produits définis avec l'équipe Tech (voir product_types.py).
 
 
 # --------------------------------------------------------------------------- chargement des séries
@@ -76,7 +73,6 @@ def load_trends(conn: psycopg.Connection) -> tuple[dict, dict]:
         return {}, {}
     df = pd.DataFrame(rows)
     df["day"] = pd.to_datetime(df["day"])
-    # Pour chaque terme, le lot le plus long (le passage « 5 ans »)
     sizes = df.groupby(["geo", "term", "batch_id"]).size().reset_index(name="n")
     best = sizes.sort_values("n").groupby(["geo", "term"]).tail(1)
     series, anchors = {}, {}
@@ -115,24 +111,30 @@ def features_at(s: pd.Series, i: int, anchor: pd.Series | None, added: list[date
     v = s.to_numpy(dtype=float)
     pre13, prev13, last26 = v[i - 13:i], v[i - 26:i - 13], v[i - 26:i]
     year_ago = v[i - 65:i - 52]
-    if pre13.mean() < MIN_LEVEL or prev13.mean() <= 0:
+    pre13_mean = float(pre13.mean())
+    prev13_mean = float(prev13.mean())
+    if pre13_mean < MIN_LEVEL or prev13_mean <= 0.0:
         return None
+    last26_mean = float(last26.mean())
+    year_ago_mean = float(year_ago.mean())
     t0 = s.index[i - 1].date()
     f = {
-        "croissance_13s": pre13.mean() / prev13.mean() - 1,
-        "croissance_52s": (pre13.mean() / year_ago.mean() - 1) if year_ago.mean() > 0 else np.nan,
-        "volatilite_26s": last26.std() / last26.mean() if last26.mean() > 0 else np.nan,
-        "pic_ratio": pre13.max() / last26.mean() if last26.mean() > 0 else np.nan,
-        "acceleration": v[i - 4:i].mean() / pre13.mean(),
+        "croissance_13s": pre13_mean / prev13_mean - 1.0,
+        "croissance_52s": (pre13_mean / year_ago_mean - 1.0) if year_ago_mean > 0.0 else np.nan,
+        "volatilite_26s": float(last26.std()) / last26_mean if last26_mean > 0.0 else np.nan,
+        "pic_ratio": float(pre13.max()) / last26_mean if last26_mean > 0.0 else np.nan,
+        "acceleration": float(v[i - 4:i].mean()) / pre13_mean,
         "popularite_vs_ancre": np.nan,
         "produits_marche": math.log1p(sum(1 for d in added if d <= t0)),
-        "niveau_13s": pre13.mean(),
+        "niveau_13s": pre13_mean,
         "t0": t0,
     }
     if anchor is not None:
         a = anchor.reindex(s.index[i - 13:i]).to_numpy(dtype=float)
-        if np.nanmean(a) > 0:
-            f["popularite_vs_ancre"] = pre13.mean() / np.nanmean(a)
+        if np.any(np.isfinite(a)):
+            a_mean = float(np.nanmean(a))
+            if a_mean > 0.0:
+                f["popularite_vs_ancre"] = pre13_mean / a_mean
     return f
 
 
@@ -141,11 +143,12 @@ def model_matrix(df: pd.DataFrame, cols: list[str] = MODEL_FEATURES) -> np.ndarr
     X = df[cols].astype(float).copy()
     for c in ("croissance_13s", "croissance_52s"):
         if c in X:
-            X[c] = np.log1p(X[c].clip(-0.95, 20))
+            X[c] = np.log1p(X[c].clip(-0.95, 20.0))
     for c in ("pic_ratio", "acceleration", "popularite_vs_ancre"):
         if c in X:
             X[c] = np.log(X[c].clip(lower=0.01))
-    return X.fillna(X.median()).fillna(0).to_numpy()
+    med = X.median(numeric_only=True)
+    return X.fillna(med).fillna(0.0).to_numpy(dtype=float)
 
 
 def build_cases(series: dict, anchors: dict, added: dict) -> pd.DataFrame:
@@ -153,15 +156,21 @@ def build_cases(series: dict, anchors: dict, added: dict) -> pd.DataFrame:
     for (geo, fid), (s, batch) in series.items():
         anchor = anchors.get(batch)
         n = len(s)
+        v = s.to_numpy(dtype=float)
         for i in range(65, n - 52 + 1, CUTOFF_STEP):
             f = features_at(s, i, anchor, added.get(fid, []))
             if (not f or f["croissance_13s"] < RISE_THRESHOLD or np.isnan(f["croissance_52s"])
                     or f["croissance_52s"] < YOY_THRESHOLD):
-                continue                              # on ne garde que les VRAIES hausses à T0
-            post = s.to_numpy(dtype=float)[i + 39:i + 52].mean()
-            before = f["niveau_13s"] / (1 + f["croissance_13s"])        # niveau avant la hausse
-            kept = (post - before) / (f["niveau_13s"] - before)          # part du gain conservée un an après
-            f.update({"zone": geo, "flavor_id": fid, "niveau_un_an_apres": post, "part_gain_conservee": kept,
+                continue
+            post = float(v[i + 39:i + 52].mean())
+            before = f["niveau_13s"] / (1.0 + f["croissance_13s"])
+            denom = f["niveau_13s"] - before
+            if not np.isfinite(post) or not np.isfinite(before) or abs(denom) <= 1e-12:
+                continue
+            kept = (post - before) / denom
+            if not np.isfinite(kept):
+                continue
+            f.update({"zone": geo, "flavor_id": fid, "niveau_un_an_apres": post, "part_gain_conservee": float(kept),
                       "label": "perenne" if kept >= KEEP_GAIN else "buzz"})
             cases.append(f)
     return pd.DataFrame(cases)
@@ -177,11 +186,36 @@ def v1_verdict(pic_ratio: float | None) -> str | None:
     return "buzz" if pic_ratio >= V1_SPIKE else "perenne"
 
 
+def _fit_predict_lofo(X: np.ndarray, y: np.ndarray, groups: np.ndarray) -> np.ndarray:
+    """Prédictions hors-arôme (Leave-One-Flavor-Out) avec imputation/mise à l'échelle par pli."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import LeaveOneGroupOut
+    from sklearn.preprocessing import StandardScaler
+
+    proba = np.zeros(len(y), dtype=float)
+    logo = LeaveOneGroupOut()
+    for train_idx, test_idx in logo.split(X, y, groups=groups):
+        X_tr = X[train_idx].copy()
+        X_te = X[test_idx].copy()
+        y_tr = y[train_idx]
+        col_med = np.nanmedian(X_tr, axis=0)
+        col_med = np.where(np.isfinite(col_med), col_med, 0.0)
+        for j in range(X_tr.shape[1]):
+            X_tr[~np.isfinite(X_tr[:, j]), j] = col_med[j]
+            X_te[~np.isfinite(X_te[:, j]), j] = col_med[j]
+        scaler = StandardScaler()
+        Z_tr = scaler.fit_transform(X_tr)
+        Z_te = scaler.transform(X_te)
+        clf = LogisticRegression(class_weight="balanced", max_iter=2000)
+        clf.fit(Z_tr, y_tr)
+        proba[test_idx] = clf.predict_proba(Z_te)[:, 1]
+    return proba
+
+
 def train_and_validate(cases: pd.DataFrame) -> tuple[dict, dict | None, np.ndarray | None]:
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import (accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score,
                                  precision_score, recall_score, roc_auc_score)
-    from sklearn.model_selection import LeaveOneGroupOut, cross_val_predict
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
 
@@ -196,11 +230,10 @@ def train_and_validate(cases: pd.DataFrame) -> tuple[dict, dict | None, np.ndarr
         info["warning"] = "Pas assez de cas pour un modèle fiable."
         return info, None, None
     X = model_matrix(cases)
-    model = make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000))
-    proba = cross_val_predict(model, X, y, groups=groups, cv=LeaveOneGroupOut(), method="predict_proba")[:, 1]
+    proba = _fit_predict_lofo(X, y, groups)
     pred = (proba >= 0.5).astype(int)
     tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
-    spike_rule = (cases["pic_ratio"].fillna(1) < V1_SPIKE).astype(int).to_numpy()   # V1 : gros pic = buzz
+    spike_rule = (cases["pic_ratio"].fillna(1) < V1_SPIKE).astype(int).to_numpy()
     majority = np.full_like(y, int(y.mean() >= 0.5))
 
     def summary(pred_):
@@ -230,15 +263,17 @@ def train_and_validate(cases: pd.DataFrame) -> tuple[dict, dict | None, np.ndarr
         "lecture": "Le but métier est de repérer les buzz pour ne pas y investir : regarder balanced_accuracy et "
                    "buzz_detectes. Toujours répondre « pérenne » a une bonne accuracy mais détecte 0 buzz.",
     })
+    model = make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000))
     model.fit(X, y)
     scaler, lr = model.named_steps["standardscaler"], model.named_steps["logisticregression"]
     info["features"] = MODEL_FEATURES
     info["coefficients"] = {f: round(float(c), 3) for f, c in zip(MODEL_FEATURES, lr.coef_[0])}
     info["selection_note"] = ("Variables choisies parmi 10 variantes comparées sur ces mêmes cas : le score est "
                               "probablement un peu optimiste ; à reconfirmer sur les mois à venir.")
+    medians = pd.DataFrame(X, columns=MODEL_FEATURES).median().fillna(0.0).tolist()
     saved = {"features": MODEL_FEATURES, "mean": scaler.mean_.tolist(), "scale": scaler.scale_.tolist(),
              "coef": lr.coef_[0].tolist(), "intercept": float(lr.intercept_[0]),
-             "medians": pd.DataFrame(model_matrix(cases), columns=MODEL_FEATURES).median().tolist()}
+             "medians": medians}
     return info, saved, proba
 
 
@@ -246,9 +281,16 @@ def predict_proba(saved: dict, feats: dict) -> float:
     cols = saved["features"]
     row = pd.DataFrame([{k: feats.get(k, np.nan) for k in cols}])
     x = model_matrix(row, cols)[0]
-    x = np.where(np.isnan(x), saved["medians"], x)
-    z = (x - np.array(saved["mean"])) / np.array(saved["scale"])
-    return float(1 / (1 + math.exp(-(float(np.dot(z, saved["coef"])) + saved["intercept"]))))
+    med = np.asarray(saved.get("medians", np.zeros_like(x)), dtype=float)
+    x = np.where(~np.isfinite(x), med, x)
+    mean = np.asarray(saved["mean"], dtype=float)
+    scale = np.where(np.abs(np.asarray(saved["scale"], dtype=float)) <= 1e-12, 1.0,
+                     np.asarray(saved["scale"], dtype=float))
+    coef = np.asarray(saved["coef"], dtype=float)
+    intercept = float(saved["intercept"])
+    z = (x - mean) / scale
+    logit = max(-500.0, min(500.0, float(np.dot(z, coef)) + intercept))
+    return float(1.0 / (1.0 + math.exp(-logit)))
 
 
 # --------------------------------------------------------------------------- fiches MiroFish
@@ -372,11 +414,10 @@ def build(conn: psycopg.Connection, out_dir: Path = OUT_DIR) -> dict:
         raise ValueError("Aucune donnée Google Trends automatique en base : lancez d'abord flavortrends collect google_trends")
     added, type_votes = product_dates(conn, finder)
 
-    # 1. Cas de référence + modèle
     cases = build_cases(series, anchors, added)
     model_info, saved, cv_proba = train_and_validate(cases) if len(cases) else ({"warning": "aucun cas"}, None, None)
     cases_out = cases.copy()
-    cases_out["proba_v2_validation"] = cv_proba if cv_proba is not None else np.nan   # prédit sans avoir vu l'arôme
+    cases_out["proba_v2_validation"] = cv_proba if cv_proba is not None else np.nan
     cases_out["verdict_v1"] = [v1_verdict(x) for x in cases_out["pic_ratio"]]
     cases_out["verdict_v2"] = ["" if np.isnan(p) else ("perenne" if p >= 0.5 else "buzz")
                                for p in cases_out["proba_v2_validation"]]
@@ -395,26 +436,26 @@ def build(conn: psycopg.Connection, out_dir: Path = OUT_DIR) -> dict:
     (out_dir / "model_metrics.json").write_text(json.dumps(model_info, ensure_ascii=False, indent=2), encoding="utf-8")
     if saved:
         (out_dir / "model_v2.json").write_text(json.dumps(saved, indent=2), encoding="utf-8")
-        (out_dir / "model_v1.json").unlink(missing_ok=True)   # ancien nom
+        (out_dir / "model_v1.json").unlink(missing_ok=True)
 
-    # 2. Indicateurs et preuves (exports Orange réutilisés)
     orange_dir = out_dir / "orange"
     export_orange(conn, orange_dir)
-    ind_rows = {r["mS#arome_id"]: r for r in csv.DictReader(open(orange_dir / "aromes_indicateurs.csv", encoding="utf-8"))}
+    with open(orange_dir / "aromes_indicateurs.csv", encoding="utf-8", newline="") as fh:
+        ind_rows = {r["mS#arome_id"]: r for r in csv.DictReader(fh)}
     evidence = defaultdict(list)
-    for d in csv.DictReader(open(orange_dir / "documents_textes.csv", encoding="utf-8")):
-        if d["D#source"] not in ("google_news", "rss", "gdelt", "youtube"):
-            continue   # pas de posts de particuliers dans les fiches (RGPD)
-        for fid in filter(None, d["mS#aromes_detectes"].split(",")):
-            if len(evidence[fid]) < 8 and d["S#titre"]:
-                evidence[fid].append({"source": d["D#source"], "date": d["mS#date"],
-                                      "title": mask_handles(d["S#titre"])[:200], "url": d["mS#url"] or None})
+    with open(orange_dir / "documents_textes.csv", encoding="utf-8", newline="") as fh:
+        for d in csv.DictReader(fh):
+            if d["D#source"] not in ("google_news", "rss", "gdelt", "youtube"):
+                continue
+            for fid in filter(None, d["mS#aromes_detectes"].split(",")):
+                if len(evidence[fid]) < 8 and d["S#titre"]:
+                    evidence[fid].append({"source": d["D#source"], "date": d["mS#date"],
+                                          "title": mask_handles(d["S#titre"])[:200], "url": d["mS#url"] or None})
 
     def num(r, k):
         v = r.get(k, "")
         return float(v) if v not in ("", None) else None
 
-    # 3. État actuel de chaque arôme + fiches
     packets_dir = out_dir / "mirofish_packets"
     packets_dir.mkdir(exist_ok=True)
     trends, manifest = [], []
